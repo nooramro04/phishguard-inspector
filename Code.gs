@@ -68,7 +68,7 @@ function onScanUrlsAction(e) {
 
     return CardService.newActionResponseBuilder()
       .setNavigation(CardService.newNavigation().updateCard(updatedCard))
-      .setNotification(CardService.newNotification().setText(notificationMsg))
+      .setNotification(CardService.newNotification().setText(cleanNotificationText_(notificationMsg)))
       .build();
   } catch (err) {
     return buildActionErrorResponse_('VirusTotal scan failed: ' + (err && err.message ? err.message : String(err)));
@@ -111,7 +111,7 @@ function onAiAnalysisAction(e) {
 
     return CardService.newActionResponseBuilder()
       .setNavigation(CardService.newNavigation().updateCard(updatedCard))
-      .setNotification(CardService.newNotification().setText(notificationMsg))
+      .setNotification(CardService.newNotification().setText(cleanNotificationText_(notificationMsg)))
       .build();
   } catch (err) {
     return buildActionErrorResponse_('AI analysis failed: ' + (err && err.message ? err.message : String(err)));
@@ -142,16 +142,21 @@ function onSaveSettingsAction(e) {
   const vtInput = formInput.vtApiKey || '';
   const geminiInput = formInput.geminiApiKey || '';
 
+  const before = getUserApiKeyStatus();
   if (!String(vtInput).trim() && !String(geminiInput).trim()) {
     return buildActionErrorResponse_('Enter at least one API key before saving.');
   }
 
-  saveUserApiKeys(vtInput, geminiInput);
+  const after = saveUserApiKeys(vtInput, geminiInput);
+  if (!after.hasVtKey && !after.hasGeminiKey && !before.hasVtKey && !before.hasGeminiKey) {
+    return buildActionErrorResponse_('Invalid or placeholder API key. Paste your real key from AI Studio or VirusTotal.');
+  }
+
   const updatedCard = buildSettingsCard_();
 
   return CardService.newActionResponseBuilder()
     .setNavigation(CardService.newNavigation().updateCard(updatedCard))
-    .setNotification(CardService.newNotification().setText('Your API keys were saved privately for your account.'))
+    .setNotification(CardService.newNotification().setText(cleanNotificationText_('Your API keys were saved privately for your account.')))
     .build();
 }
 
@@ -167,7 +172,7 @@ function onClearSettingsAction(e) {
 
   return CardService.newActionResponseBuilder()
     .setNavigation(CardService.newNavigation().updateCard(updatedCard))
-    .setNotification(CardService.newNotification().setText('Saved API keys cleared for your account.'))
+    .setNotification(CardService.newNotification().setText(cleanNotificationText_('Saved API keys cleared for your account.')))
     .build();
 }
 
@@ -260,6 +265,7 @@ function loadMessageFromEvent_(e) {
   return {
     from: message.getFrom() || '',
     replyTo: getHeaderSafely_(message, 'Reply-To') || message.getReplyTo() || '',
+    authResults: getHeaderSafely_(message, 'Authentication-Results'),
     subject: message.getSubject() || '',
     plainBody: message.getPlainBody() || '',
     htmlBody: message.getBody() || ''
@@ -394,6 +400,9 @@ function buildVirusTotalSection_(vtResult) {
     section.addWidget(
       CardService.newTextParagraph().setText('<b>Notice:</b> ' + escapeHtml_(vtResult.error))
     );
+    if (vtResult.missingKey) {
+      addMissingKeyButton_(section);
+    }
   }
 
   const items = vtResult.results || [];
@@ -445,6 +454,9 @@ function buildAiSection_(aiResult) {
     section.addWidget(
       CardService.newTextParagraph().setText('<b>Notice:</b> ' + escapeHtml_(aiResult.error || 'AI analysis failed.'))
     );
+    if (aiResult.missingKey) {
+      addMissingKeyButton_(section);
+    }
     return section;
   }
 
@@ -456,15 +468,36 @@ function buildAiSection_(aiResult) {
   }
 
   const cacheTag = aiResult.cached ? ' (cached)' : '';
+  const modelLine = aiResult.model ? ('<br><i>Model: ' + escapeHtml_(aiResult.model) + '</i>') : '';
   section.addWidget(
     CardService.newTextParagraph().setText(
       icon + ' <b>Verdict:</b> ' + escapeHtml_(aiResult.verdict + cacheTag) +
       ' (<b>Score:</b> ' + escapeHtml_(String(aiResult.aiRiskScore)) + '/100)<br>' +
-      '<b>Reasoning:</b> ' + escapeHtml_(aiResult.reasoning)
+      '<b>Reasoning:</b> ' + escapeHtml_(aiResult.reasoning) +
+      modelLine
     )
   );
 
   return section;
+}
+
+/**
+ * Adds a direct inline button to open the BYOK Settings card when a key is missing.
+ *
+ * @param {GoogleAppsScript.Card_Service.CardSection} section
+ * @private
+ */
+function addMissingKeyButton_(section) {
+  section.addWidget(
+    CardService.newButtonSet().addButton(
+      CardService.newTextButton()
+        .setText('Configure API Keys Now')
+        .setTextButtonStyle(CardService.TextButtonStyle.FILLED)
+        .setOnClickAction(
+          CardService.newAction().setFunctionName('onOpenSettingsCard')
+        )
+    )
+  );
 }
 
 /**
@@ -544,8 +577,13 @@ function computeRiskBadge_(heuristics, vtResult, aiResult) {
     }
   }
 
-  if (aiResult && aiResult.ok && typeof aiResult.aiRiskScore === 'number') {
-    effectiveScore = Math.max(effectiveScore, aiResult.aiRiskScore);
+  if (aiResult && aiResult.ok) {
+    if (typeof aiResult.aiRiskScore === 'number') {
+      effectiveScore = Math.max(effectiveScore, aiResult.aiRiskScore);
+    }
+    if (aiResult.verdict === 'Phishing') {
+      effectiveScore = Math.max(effectiveScore, 75);
+    }
   }
 
   effectiveScore = Math.min(100, Math.max(0, effectiveScore));
@@ -586,8 +624,23 @@ function buildErrorCard_(errorMessage) {
  */
 function buildActionErrorResponse_(errorMessage) {
   return CardService.newActionResponseBuilder()
-    .setNotification(CardService.newNotification().setText(errorMessage))
+    .setNotification(CardService.newNotification().setText(cleanNotificationText_(errorMessage)))
     .build();
+}
+
+/**
+ * Sanitizes and truncates notification banner text for CardService RPC limits.
+ *
+ * @param {string} message
+ * @return {string}
+ * @private
+ */
+function cleanNotificationText_(message) {
+  const cleaned = String(message || '')
+    .replace(/[\r\n\t\u0000-\u001F\u007F]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return truncateText_(cleaned, 160);
 }
 
 /**
@@ -653,7 +706,8 @@ function compactAiResultForParam_(aiResult) {
     cached: Boolean(aiResult.cached),
     aiRiskScore: aiResult.aiRiskScore,
     verdict: aiResult.verdict,
-    reasoning: aiResult.reasoning ? truncateText_(aiResult.reasoning, 1000) : undefined,
+    model: aiResult.model ? truncateText_(aiResult.model, 40) : undefined,
+    reasoning: aiResult.reasoning ? truncateText_(aiResult.reasoning, 500) : undefined,
     error: aiResult.error ? truncateText_(aiResult.error, 200) : undefined
   };
 }
@@ -701,6 +755,8 @@ function truncateText_(str, maxLen) {
  */
 function stripHtmlForAi_(html) {
   return String(html || '')
+    .replace(/<!--[\s\S]*?-->/g, ' ')
+    .replace(/<head[\s\S]*?<\/head>/gi, ' ')
     .replace(/<style[\s\S]*?<\/style>/gi, ' ')
     .replace(/<script[\s\S]*?<\/script>/gi, ' ')
     .replace(/<[^>]*>/g, ' ')

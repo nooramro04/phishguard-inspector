@@ -150,6 +150,28 @@ function runLocalHeuristics(messageData) {
     );
   }
 
+  // 1b. Cryptographic Email Authentication Failures (SPF / DKIM / DMARC)
+  if (data.authResults && typeof data.authResults === 'string') {
+    const failedAuth = [];
+    if (/\bspf=(?:fail|softfail)\b/i.test(data.authResults)) failedAuth.push('SPF');
+    if (/\bdkim=fail\b/i.test(data.authResults)) failedAuth.push('DKIM');
+    if (/\bdmarc=fail\b/i.test(data.authResults)) failedAuth.push('DMARC');
+    if (failedAuth.length > 0) {
+      score += 25;
+      flags.push(
+        'Email Authentication Failure: Header reports failed ' + failedAuth.join('/') + ' verification.'
+      );
+    }
+  }
+
+  // 1c. Punycode / IDN Homograph Sender Domain
+  if (fromInfo.domain && /(?:^|\.)xn--/i.test(fromInfo.domain)) {
+    score += 25;
+    flags.push(
+      'Homograph Sender Domain: Sender uses Punycode lookalike domain "' + fromInfo.domain + '".'
+    );
+  }
+
   // 2. Brand Impersonation: Protected brand in display name using a free webmail provider
   if (fromInfo.displayName && fromInfo.domain && FREE_EMAIL_PROVIDERS_.has(fromInfo.domain)) {
     const normalizedDisplay = fromInfo.displayName.toLowerCase();
@@ -251,6 +273,7 @@ function inspectLinks_(htmlBody, plainBody) {
   let hasHttpLink = false;
   const ipUrls = [];
   const shortenerUrls = [];
+  const punycodeHosts = [];
   const mismatchDetails = [];
 
   // Extract <a href="...">anchor text</a> pairs
@@ -307,6 +330,10 @@ function inspectLinks_(htmlBody, plainBody) {
     if (URL_SHORTENERS_.has(host) || URL_SHORTENERS_.has(getRegistrableDomain_(host))) {
       shortenerUrls.push(host);
     }
+
+    if (/(?:^|\.)xn--/i.test(host)) {
+      punycodeHosts.push(host);
+    }
   });
 
   if (hasHttpLink) {
@@ -322,6 +349,11 @@ function inspectLinks_(htmlBody, plainBody) {
   if (shortenerUrls.length > 0) {
     score += 15;
     flags.push('URL Shortener: Link uses obfuscating shortener (' + Array.from(new Set(shortenerUrls)).join(', ') + ').');
+  }
+
+  if (punycodeHosts.length > 0) {
+    score += 25;
+    flags.push('Homograph / Punycode URL: Link uses IDN lookalike domain (' + Array.from(new Set(punycodeHosts)).join(', ') + ').');
   }
 
   if (mismatchDetails.length > 0) {
