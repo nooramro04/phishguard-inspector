@@ -755,6 +755,7 @@ function truncateText_(str, maxLen) {
  */
 function stripHtmlForAi_(html) {
   return String(html || '')
+    .slice(0, 60000)
     .replace(/<!--[\s\S]*?-->/g, ' ')
     .replace(/<head[\s\S]*?<\/head>/gi, ' ')
     .replace(/<style[\s\S]*?<\/style>/gi, ' ')

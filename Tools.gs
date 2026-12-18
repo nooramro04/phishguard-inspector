@@ -10,10 +10,15 @@ const VT_CACHE_TTL_SECONDS_ = 21600; // 6 hours
 
 const GEMINI_INTERACTIONS_URL_ = 'https://generativelanguage.googleapis.com/v1beta/interactions';
 const GEMINI_GENERATE_BASE_URL_ = 'https://generativelanguage.googleapis.com/v1beta/models/';
-const GEMINI_MODEL_ = 'gemini-3.8-flash';
-const GEMINI_FALLBACK_MODELS_ = ['gemini-3.8-flash', 'gemini-3.5-flash-lite', 'gemini-2.5-flash'];
-const GEMINI_MAX_BODY_CHARS_ = 3200;
-const GEMINI_MAX_OUTPUT_TOKENS_ = 450;
+const GEMINI_MODEL_ = 'gemini-3.5-flash-lite';
+const GEMINI_FALLBACK_MODELS_ = [
+  { model: 'gemini-3.5-flash-lite', thinkingLevel: 'minimal' },
+  { model: 'gemini-3.1-flash-lite', thinkingLevel: null }
+];
+const GEMINI_MAX_BODY_CHARS_ = 2800;
+const GEMINI_MAX_RAW_PRECLEAN_CHARS_ = 60000;
+const GEMINI_MAX_OUTPUT_TOKENS_ = 350;
+const AI_MAX_ELAPSED_BUDGET_MS_ = 22000;
 const AI_CACHE_TTL_SECONDS_ = 3600; // 1 hour
 
 const PROP_VT_API_KEY_ = 'VIRUSTOTAL_API_KEY';
@@ -360,6 +365,7 @@ function analyzeWithAI(emailContent) {
  * @private
  */
 function callGeminiWithFallback_(apiKey, formattedInput) {
+  const startMs = Date.now();
   const interactionsAttempt = invokeInteractionsEndpoint_(apiKey, formattedInput);
   if (interactionsAttempt.ok || interactionsAttempt.fatal) {
     return interactionsAttempt.result;
@@ -367,8 +373,16 @@ function callGeminiWithFallback_(apiKey, formattedInput) {
 
   let lastError = interactionsAttempt.result;
   for (let i = 0; i < GEMINI_FALLBACK_MODELS_.length; i++) {
-    const modelName = GEMINI_FALLBACK_MODELS_[i];
-    const fallbackAttempt = invokeGenerateContentEndpoint_(apiKey, modelName, formattedInput);
+    if (Date.now() - startMs >= AI_MAX_ELAPSED_BUDGET_MS_) {
+      console.warn('[PhishGuard AI] Stopping fallback to avoid Add-on timeout (' + (Date.now() - startMs) + 'ms elapsed).');
+      return {
+        ok: false,
+        error: 'Gemini API response was too slow. Please try clicking AI Threat Analysis again.'
+      };
+    }
+
+    const spec = GEMINI_FALLBACK_MODELS_[i];
+    const fallbackAttempt = invokeGenerateContentEndpoint_(apiKey, spec.model, spec.thinkingLevel, formattedInput);
     if (fallbackAttempt.ok || fallbackAttempt.fatal) {
       return fallbackAttempt.result;
     }
@@ -382,7 +396,8 @@ function callGeminiWithFallback_(apiKey, formattedInput) {
 }
 
 /**
- * Invokes the primary Gemini Interactions REST endpoint.
+ * Invokes the primary Gemini Interactions REST endpoint using ultra-fast Flash-Lite
+ * with minimal thinking so Add-on callbacks finish well under Gmail's ~45s timeout.
  *
  * @param {string} apiKey
  * @param {string} formattedInput
@@ -396,8 +411,7 @@ function invokeInteractionsEndpoint_(apiKey, formattedInput) {
     system_instruction: GEMINI_SOC_SYSTEM_INSTRUCTION_,
     input: formattedInput,
     generation_config: {
-      thinking_level: 'low',
-      max_output_tokens: GEMINI_MAX_OUTPUT_TOKENS_
+      thinking_level: 'minimal'
     },
     response_format: {
       type: 'text',
@@ -431,21 +445,40 @@ function invokeInteractionsEndpoint_(apiKey, formattedInput) {
       'Api-Revision': '2026-05-20'
     },
     requestBody,
-    GEMINI_MODEL_
+    GEMINI_MODEL_,
+    'interactions'
   );
 }
 
 /**
- * Invokes the classic generateContent REST endpoint as a fallback.
+ * Invokes the classic generateContent REST endpoint as a fast fallback.
  *
  * @param {string} apiKey
  * @param {string} modelName
+ * @param {string|null} thinkingLevel
  * @param {string} formattedInput
  * @return {{ok: boolean, fatal: boolean, result: Object}}
  * @private
  */
-function invokeGenerateContentEndpoint_(apiKey, modelName, formattedInput) {
+function invokeGenerateContentEndpoint_(apiKey, modelName, thinkingLevel, formattedInput) {
   const url = GEMINI_GENERATE_BASE_URL_ + encodeURIComponent(modelName) + ':generateContent';
+  const genConfig = {
+    responseMimeType: 'application/json',
+    maxOutputTokens: GEMINI_MAX_OUTPUT_TOKENS_,
+    responseSchema: {
+      type: 'OBJECT',
+      properties: {
+        aiRiskScore: { type: 'INTEGER' },
+        verdict: { type: 'STRING', enum: ['Safe', 'Suspicious', 'Phishing'] },
+        reasoning: { type: 'STRING' }
+      },
+      required: ['aiRiskScore', 'verdict', 'reasoning']
+    }
+  };
+  if (thinkingLevel) {
+    genConfig.thinkingConfig = { thinkingLevel: thinkingLevel };
+  }
+
   const requestBody = {
     systemInstruction: {
       parts: [{ text: GEMINI_SOC_SYSTEM_INSTRUCTION_ }]
@@ -456,40 +489,32 @@ function invokeGenerateContentEndpoint_(apiKey, modelName, formattedInput) {
         parts: [{ text: formattedInput }]
       }
     ],
-    generationConfig: {
-      responseMimeType: 'application/json',
-      maxOutputTokens: GEMINI_MAX_OUTPUT_TOKENS_,
-      responseSchema: {
-        type: 'OBJECT',
-        properties: {
-          aiRiskScore: { type: 'INTEGER' },
-          verdict: { type: 'STRING', enum: ['Safe', 'Suspicious', 'Phishing'] },
-          reasoning: { type: 'STRING' }
-        },
-        required: ['aiRiskScore', 'verdict', 'reasoning']
-      }
-    }
+    generationConfig: genConfig
   };
 
   return executeGeminiHttpCall_(
     url,
     { 'x-goog-api-key': apiKey },
     requestBody,
-    modelName
+    modelName,
+    'generateContent'
   );
 }
 
 /**
- * Executes a Gemini HTTP request and classifies errors into fatal vs fallback-eligible.
+ * Executes a Gemini HTTP request, logs non-sensitive timing/status diagnostics,
+ * and classifies errors into fatal vs fallback-eligible.
  *
  * @param {string} url
  * @param {Object} headers
  * @param {Object} requestBody
  * @param {string} modelName
+ * @param {string} endpointTag
  * @return {{ok: boolean, fatal: boolean, result: Object}}
  * @private
  */
-function executeGeminiHttpCall_(url, headers, requestBody, modelName) {
+function executeGeminiHttpCall_(url, headers, requestBody, modelName, endpointTag) {
+  const callStart = Date.now();
   try {
     const response = UrlFetchApp.fetch(url, {
       method: 'post',
@@ -500,6 +525,8 @@ function executeGeminiHttpCall_(url, headers, requestBody, modelName) {
     });
 
     const statusCode = response.getResponseCode();
+    const elapsedMs = Date.now() - callStart;
+    console.log('[PhishGuard AI] ' + endpointTag + ' (' + modelName + ') -> HTTP ' + statusCode + ' in ' + elapsedMs + 'ms');
     const rawText = response.getContentText();
 
     if (statusCode === 401 || statusCode === 403) {
@@ -529,6 +556,7 @@ function executeGeminiHttpCall_(url, headers, requestBody, modelName) {
       const errMsg = errJson && errJson.error && errJson.error.message
         ? errJson.error.message
         : ('HTTP ' + statusCode);
+      console.warn('[PhishGuard AI] Fallback-eligible error on ' + endpointTag + ' (' + modelName + '): ' + errMsg);
       return {
         ok: false,
         fatal: false,
@@ -756,6 +784,7 @@ function formatEmailForAiPrompt_(emailContent) {
  */
 function cleanEmailBodyForAi_(rawBody) {
   return String(rawBody || '')
+    .slice(0, GEMINI_MAX_RAW_PRECLEAN_CHARS_)
     .replace(/<!--[\s\S]*?-->/g, ' ')
     .replace(/<head[\s\S]*?<\/head>/gi, ' ')
     .replace(/<style[\s\S]*?<\/style>/gi, ' ')
